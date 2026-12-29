@@ -43,6 +43,8 @@ import {
   LayoutGrid,
   Save,
   ArrowLeft,
+  Bot,
+  Users,
 } from 'lucide-react';
 
 // ==========================================
@@ -331,6 +333,105 @@ function hasAnyLegalMoves(board, color) {
     }
   }
   return false;
+}
+
+function uciToCoords(uci) {
+  if (!uci || uci.length < 4) return null;
+  const fc = FILES.indexOf(uci[0]);
+  const fr = 8 - parseInt(uci[1], 10);
+  const tc = FILES.indexOf(uci[2]);
+  const tr = 8 - parseInt(uci[3], 10);
+  if (fc < 0 || tc < 0 || fr < 0 || fr > 7 || tr < 0 || tr > 7) return null;
+  return { fr, fc, tr, tc };
+}
+
+// ==========================================
+// STOCKFISH WEB WORKER HOOK
+// ==========================================
+function useStockfish() {
+  const workerRef = useRef(null);
+  const pendingResolverRef = useRef(null);
+  const [ready, setReady] = useState(false);
+
+  useEffect(() => {
+    let worker = null;
+    try {
+      worker = new Worker(`${import.meta.env.BASE_URL}stockfish-19-lite-single.js`);
+      workerRef.current = worker;
+
+      worker.onmessage = (event) => {
+        const line = typeof event.data === 'string' ? event.data : event.data?.data;
+        if (!line) return;
+
+        if (line === 'uciok') {
+          setReady(true);
+        }
+
+        if (line.startsWith('bestmove') && pendingResolverRef.current) {
+          const bestMove = line.split(' ')[1];
+          const resolve = pendingResolverRef.current;
+          pendingResolverRef.current = null;
+          resolve(bestMove);
+        }
+      };
+
+      worker.onerror = (err) => {
+        console.error('Stockfish Worker error:', err);
+        if (pendingResolverRef.current) {
+          const resolve = pendingResolverRef.current;
+          pendingResolverRef.current = null;
+          resolve(null);
+        }
+      };
+
+      worker.postMessage('uci');
+    } catch (err) {
+      console.error('Failed to start Stockfish Worker:', err);
+    }
+
+    return () => {
+      if (pendingResolverRef.current) {
+        pendingResolverRef.current(null);
+        pendingResolverRef.current = null;
+      }
+      if (worker) worker.terminate();
+      workerRef.current = null;
+    };
+  }, []);
+
+  const requestMove = useCallback((fen, elo = 1500) => {
+    const worker = workerRef.current;
+    if (!worker) return Promise.resolve(null);
+
+    if (pendingResolverRef.current) {
+      pendingResolverRef.current(null);
+      pendingResolverRef.current = null;
+    }
+
+    return new Promise((resolve) => {
+      pendingResolverRef.current = resolve;
+
+      const clampedElo = Math.max(600, Math.min(2800, Number(elo) || 1500));
+      worker.postMessage('stop');
+
+      if (clampedElo >= 1320) {
+        worker.postMessage('setoption name UCI_LimitStrength value true');
+        worker.postMessage(`setoption name UCI_Elo value ${clampedElo}`);
+        worker.postMessage(`position fen ${fen}`);
+        worker.postMessage('go movetime 450');
+      } else {
+        // Beginner floor workaround (< 1320 Elo)
+        const skill = Math.max(0, Math.min(5, Math.round(((clampedElo - 600) / 720) * 5)));
+        const depth = clampedElo < 900 ? 1 : 2;
+        worker.postMessage('setoption name UCI_LimitStrength value false');
+        worker.postMessage(`setoption name Skill Level value ${skill}`);
+        worker.postMessage(`position fen ${fen}`);
+        worker.postMessage(`go depth ${depth}`);
+      }
+    });
+  }, []);
+
+  return { ready, requestMove };
 }
 
 // ==========================================
@@ -735,11 +836,17 @@ export default function App() {
   const [editingRule, setEditingRule] = useState(null);
   const fileInputRef = useRef(null);
 
-  // Sandbox State
+  // Sandbox State + Stockfish AI
   const [sandboxBoard, setSandboxBoard] = useState(() => parseFEN(STANDARD_FEN).board);
   const [sandboxTurn, setSandboxTurn] = useState('w');
   const [sandboxSelected, setSandboxSelected] = useState(null);
   const [sandboxLastMove, setSandboxLastMove] = useState(null);
+  const [vsAi, setVsAi] = useState(true);
+  const [playerColor, setPlayerColor] = useState('w');
+  const [aiElo, setAiElo] = useState(1400);
+  const [aiThinking, setAiThinking] = useState(false);
+
+  const { ready: stockfishReady, requestMove: requestStockfishMove } = useStockfish();
 
   const canEdit = isEditUnlocked;
 
@@ -966,47 +1073,120 @@ export default function App() {
   };
 
   // ==========================================
-  // SANDBOX MOVE LOGIC
+  // SANDBOX MOVE LOGIC + STOCKFISH AI
   // ==========================================
+  const aiColor = playerColor === 'w' ? 'b' : 'w';
+  const isPlayerTurnInSandbox = !vsAi || sandboxTurn === playerColor;
+
   const sandboxLegalMoves = useMemo(() => {
-    if (!sandboxSelected) return [];
+    if (!sandboxSelected || !isPlayerTurnInSandbox) return [];
     const piece = sandboxBoard[sandboxSelected.r]?.[sandboxSelected.c];
     if (!piece || getPieceColor(piece) !== sandboxTurn) return [];
     return getLegalMoves(sandboxBoard, sandboxSelected.r, sandboxSelected.c);
-  }, [sandboxBoard, sandboxSelected, sandboxTurn]);
+  }, [sandboxBoard, sandboxSelected, sandboxTurn, isPlayerTurnInSandbox]);
 
-  const executeSandboxMove = (fr, fc, tr, tc) => {
-    const piece = sandboxBoard[fr][fc];
-    if (!piece || getPieceColor(piece) !== sandboxTurn) return;
-    const legal = getLegalMoves(sandboxBoard, fr, fc);
-    if (!legal.some((m) => m.r === tr && m.c === tc)) return;
-    const next = cloneBoard(sandboxBoard);
-    let moved = piece;
-    if (piece === 'P' && tr === 0) moved = 'Q';
-    if (piece === 'p' && tr === 7) moved = 'q';
-    next[tr][tc] = moved;
-    next[fr][fc] = null;
-    setSandboxBoard(next);
-    setSandboxLastMove({ from: { r: fr, c: fc }, to: { r: tr, c: tc } });
-    setSandboxSelected(null);
-    const nextTurn = sandboxTurn === 'w' ? 'b' : 'w';
-    setSandboxTurn(nextTurn);
-    if (isKingInCheck(next, nextTurn) && !hasAnyLegalMoves(next, nextTurn)) {
-      showToast(`Checkmate! ${sandboxTurn === 'w' ? 'White' : 'Black'} wins!`);
-    }
-  };
+  const executeSandboxMove = useCallback(
+    (fr, fc, tr, tc, allowAiTurn = false) => {
+      const piece = sandboxBoard[fr][fc];
+      if (!piece || getPieceColor(piece) !== sandboxTurn) return false;
+      if (!allowAiTurn && vsAi && sandboxTurn !== playerColor) return false;
+
+      const legal = getLegalMoves(sandboxBoard, fr, fc);
+      if (!legal.some((m) => m.r === tr && m.c === tc)) return false;
+
+      const next = cloneBoard(sandboxBoard);
+      let moved = piece;
+      if (piece === 'P' && tr === 0) moved = 'Q';
+      if (piece === 'p' && tr === 7) moved = 'q';
+      next[tr][tc] = moved;
+      next[fr][fc] = null;
+
+      setSandboxBoard(next);
+      setSandboxLastMove({ from: { r: fr, c: fc }, to: { r: tr, c: tc } });
+      setSandboxSelected(null);
+
+      const nextTurn = sandboxTurn === 'w' ? 'b' : 'w';
+      setSandboxTurn(nextTurn);
+
+      if (isKingInCheck(next, nextTurn) && !hasAnyLegalMoves(next, nextTurn)) {
+        showToast(`Checkmate! ${sandboxTurn === 'w' ? 'White' : 'Black'} wins!`);
+      } else if (isKingInCheck(next, nextTurn)) {
+        showToast(`${nextTurn === 'w' ? 'White' : 'Black'} is in Check!`, 'info');
+      }
+      return true;
+    },
+    [sandboxBoard, sandboxTurn, vsAi, playerColor, showToast]
+  );
 
   const handleSandboxClick = (r, c, isDragStart = false) => {
+    if (!isPlayerTurnInSandbox || aiThinking) return;
     const p = sandboxBoard[r][c];
     if (sandboxSelected && !isDragStart) {
       const legal = getLegalMoves(sandboxBoard, sandboxSelected.r, sandboxSelected.c);
       if (legal.some((m) => m.r === r && m.c === c)) {
-        executeSandboxMove(sandboxSelected.r, sandboxSelected.c, r, c);
+        executeSandboxMove(sandboxSelected.r, sandboxSelected.c, r, c, false);
         return;
       }
     }
     if (p && getPieceColor(p) === sandboxTurn) setSandboxSelected({ r, c });
     else setSandboxSelected(null);
+  };
+
+  useEffect(() => {
+    if (activeTab !== 'sandbox' || !vsAi || sandboxTurn !== aiColor) return;
+    if (!hasAnyLegalMoves(sandboxBoard, aiColor)) return;
+
+    let cancelled = false;
+    setAiThinking(true);
+
+    const fen = boardToFEN(sandboxBoard, aiColor);
+    requestStockfishMove(fen, aiElo).then((bestMove) => {
+      if (cancelled) return;
+      setAiThinking(false);
+
+      const coords = uciToCoords(bestMove);
+      if (coords) {
+        const applied = executeSandboxMove(coords.fr, coords.fc, coords.tr, coords.tc, true);
+        if (applied) return;
+      }
+
+      // Fallback legal move if Stockfish returns a move outside simplified rules
+      for (let r = 0; r < 8; r++) {
+        for (let c = 0; c < 8; c++) {
+          if (getPieceColor(sandboxBoard[r][c]) === aiColor) {
+            const moves = getLegalMoves(sandboxBoard, r, c);
+            if (moves.length > 0) {
+              const chosen = moves[Math.floor(Math.random() * moves.length)];
+              executeSandboxMove(r, c, chosen.r, chosen.c, true);
+              return;
+            }
+          }
+        }
+      }
+    });
+
+    return () => {
+      cancelled = true;
+    };
+  }, [
+    activeTab,
+    vsAi,
+    sandboxTurn,
+    aiColor,
+    sandboxBoard,
+    aiElo,
+    requestStockfishMove,
+    executeSandboxMove,
+  ]);
+
+  const resetSandbox = (nextPlayerColor = playerColor) => {
+    setSandboxBoard(parseFEN(STANDARD_FEN).board);
+    setSandboxTurn('w');
+    setSandboxSelected(null);
+    setSandboxLastMove(null);
+    setAiThinking(false);
+    setPlayerColor(nextPlayerColor);
+    showToast('Sandbox reset to starting position.');
   };
 
   // ==========================================
@@ -1908,28 +2088,31 @@ export default function App() {
         )}
 
         {activeTab === 'sandbox' && (
-          <div className={`max-w-3xl mx-auto rounded-2xl border p-5 sm:p-6 ${cardBg}`}>
-            <div className="flex flex-wrap items-center justify-between gap-3 mb-5">
+          <div className={`max-w-3xl mx-auto rounded-2xl border p-5 sm:p-6 space-y-5 ${cardBg}`}>
+            <div className="flex flex-wrap items-center justify-between gap-3">
               <div>
                 <h2 className="text-xl font-bold flex items-center gap-2">
                   <Gamepad2 className="w-5 h-5 text-amber-600" /> Free Play Sandbox
                 </h2>
                 <p className="text-sm opacity-75">
-                  Play a live demo game with full legal move highlighting.
+                  {vsAi
+                    ? `Playing vs. Stockfish (~${aiElo} Elo) • Engine ${
+                        stockfishReady ? 'ready' : 'starting...'
+                      }`
+                    : 'Play a live 2-player game with full legal move highlighting.'}
                 </p>
               </div>
               <div className="flex items-center gap-2">
+                {aiThinking && (
+                  <span className="px-3 py-1 rounded-full text-xs font-semibold bg-amber-600 text-white animate-pulse">
+                    Stockfish thinking...
+                  </span>
+                )}
                 <span className="px-3 py-1 rounded-full text-xs font-semibold bg-amber-500/15 text-amber-700 dark:text-amber-300 border border-amber-500/30">
                   {sandboxTurn === 'w' ? 'White to Move' : 'Black to Move'}
                 </span>
                 <button
-                  onClick={() => {
-                    setSandboxBoard(parseFEN(STANDARD_FEN).board);
-                    setSandboxTurn('w');
-                    setSandboxSelected(null);
-                    setSandboxLastMove(null);
-                    showToast('Sandbox reset to starting position.');
-                  }}
+                  onClick={() => resetSandbox(playerColor)}
                   className="flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-semibold border border-stone-300 dark:border-slate-700 hover:bg-stone-100 dark:hover:bg-slate-800"
                 >
                   <RotateCcw className="w-3.5 h-3.5" /> Reset Game
@@ -1937,15 +2120,87 @@ export default function App() {
               </div>
             </div>
 
+            {/* AI CONTROLS */}
+            <div className="rounded-xl border border-stone-200 dark:border-slate-800 p-4 flex flex-col sm:flex-row sm:items-center justify-between gap-4">
+              <div className="flex flex-wrap items-center gap-2">
+                <button
+                  onClick={() => setVsAi(true)}
+                  className={`flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-semibold border transition-colors ${
+                    vsAi
+                      ? 'bg-amber-600 text-white border-amber-600'
+                      : 'border-stone-300 dark:border-slate-700'
+                  }`}
+                >
+                  <Bot className="w-3.5 h-3.5" /> vs. Stockfish
+                </button>
+                <button
+                  onClick={() => {
+                    setVsAi(false);
+                    setAiThinking(false);
+                  }}
+                  className={`flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-semibold border transition-colors ${
+                    !vsAi
+                      ? 'bg-amber-600 text-white border-amber-600'
+                      : 'border-stone-300 dark:border-slate-700'
+                  }`}
+                >
+                  <Users className="w-3.5 h-3.5" /> 2 Players
+                </button>
+
+                {vsAi && (
+                  <div className="flex items-center gap-1 ml-1">
+                    <button
+                      onClick={() => resetSandbox('w')}
+                      className={`px-2.5 py-1.5 rounded-lg text-xs font-semibold border ${
+                        playerColor === 'w'
+                          ? 'bg-emerald-600 text-white border-emerald-600'
+                          : 'border-stone-300 dark:border-slate-700'
+                      }`}
+                    >
+                      Play White
+                    </button>
+                    <button
+                      onClick={() => resetSandbox('b')}
+                      className={`px-2.5 py-1.5 rounded-lg text-xs font-semibold border ${
+                        playerColor === 'b'
+                          ? 'bg-emerald-600 text-white border-emerald-600'
+                          : 'border-stone-300 dark:border-slate-700'
+                      }`}
+                    >
+                      Play Black
+                    </button>
+                  </div>
+                )}
+              </div>
+
+              {vsAi && (
+                <div className="flex items-center gap-3 min-w-[210px]">
+                  <label htmlFor="elo-slider" className="text-xs font-semibold whitespace-nowrap">
+                    Elo: {aiElo}
+                  </label>
+                  <input
+                    id="elo-slider"
+                    type="range"
+                    min={600}
+                    max={2800}
+                    step={50}
+                    value={aiElo}
+                    onChange={(e) => setAiElo(Number(e.target.value))}
+                    className="w-full accent-amber-600 cursor-pointer"
+                  />
+                </div>
+              )}
+            </div>
+
             <div className="flex justify-center">
               <ChessBoard
                 board={sandboxBoard}
                 onSquareClick={handleSandboxClick}
-                onMovePiece={executeSandboxMove}
+                onMovePiece={(fr, fc, tr, tc) => executeSandboxMove(fr, fc, tr, tc, false)}
                 selectedSquare={sandboxSelected}
                 legalMoves={sandboxLegalMoves}
                 lastMove={sandboxLastMove}
-                turn={sandboxTurn}
+                turn={vsAi ? playerColor : sandboxTurn}
               />
             </div>
           </div>
