@@ -65,6 +65,33 @@ const auth = firebaseApp ? getAuth(firebaseApp) : null;
 const db = firebaseApp ? getFirestore(firebaseApp) : null;
 const appId = typeof __app_id !== 'undefined' ? __app_id : 'default-app-id';
 
+const STORAGE_KEYS = {
+  scenarios: 'chess_academy_scenarios_v1',
+  rules: 'chess_academy_rules_v1',
+  user: 'chess_academy_user_v1',
+  stats: 'chess_academy_stats_v1',
+};
+
+function loadFromStorage(key, fallback) {
+  try {
+    const raw = window.localStorage.getItem(key);
+    if (!raw) return fallback;
+    const parsed = JSON.parse(raw);
+    return parsed ?? fallback;
+  } catch (err) {
+    console.warn(`Could not read ${key} from localStorage:`, err);
+    return fallback;
+  }
+}
+
+function saveToStorage(key, value) {
+  try {
+    window.localStorage.setItem(key, JSON.stringify(value));
+  } catch (err) {
+    console.warn(`Could not save ${key} to localStorage:`, err);
+  }
+}
+
 // ==========================================
 // CHESS SVG PIECES (Staunton-style vectors)
 // ==========================================
@@ -1848,10 +1875,23 @@ export default function App() {
   const [toast, setToast] = useState(null);
   const [confirmModal, setConfirmModal] = useState(null);
 
-  // Local state data (synced with cloud storage when available)
-  const [scenarios, setScenarios] = useState(STARTER_SCENARIOS);
-  const [rules, setRules] = useState(STARTER_RULES);
+  // Local state data (synced with cloud storage when available + localStorage fallback)
+  const [scenarios, setScenarios] = useState(() =>
+    loadFromStorage(STORAGE_KEYS.scenarios, STARTER_SCENARIOS)
+  );
+  const [rules, setRules] = useState(() =>
+    loadFromStorage(STORAGE_KEYS.rules, STARTER_RULES)
+  );
   const [fbUser, setFbUser] = useState(null);
+
+  // Persist scenarios & rules to localStorage whenever they change
+  useEffect(() => {
+    saveToStorage(STORAGE_KEYS.scenarios, scenarios);
+  }, [scenarios]);
+
+  useEffect(() => {
+    saveToStorage(STORAGE_KEYS.rules, rules);
+  }, [rules]);
 
   // Initialize Auth FIRST before any database reads/writes
   useEffect(() => {
@@ -2002,8 +2042,10 @@ export default function App() {
   const moveListEndRef = useRef(null);
   const gameOverTimerRef = useRef(null);
 
-  // User Account State (in-memory for live preview)
-  const [currentUser, setCurrentUser] = useState(null);
+  // User Account State (persisted to localStorage)
+  const [currentUser, setCurrentUser] = useState(() =>
+    loadFromStorage(STORAGE_KEYS.user, null)
+  );
   const [showAuthModal, setShowAuthModal] = useState(false);
   const [authMode, setAuthMode] = useState('login'); // 'login' | 'signup'
   const [authUsername, setAuthUsername] = useState('');
@@ -2011,12 +2053,31 @@ export default function App() {
   const [authPassword, setAuthPassword] = useState('');
   const [authError, setAuthError] = useState('');
   const [showProfileMenu, setShowProfileMenu] = useState(false);
-  const [userStats, setUserStats] = useState({
-    wins: 0,
-    losses: 0,
-    draws: 0,
-    bestElo: 0,
-  });
+  const [userStats, setUserStats] = useState(() =>
+    loadFromStorage(STORAGE_KEYS.stats, {
+      wins: 0,
+      losses: 0,
+      draws: 0,
+      bestElo: 0,
+    })
+  );
+
+  // Persist account & stats to localStorage whenever they change
+  useEffect(() => {
+    if (currentUser) {
+      saveToStorage(STORAGE_KEYS.user, currentUser);
+    } else {
+      try {
+        window.localStorage.removeItem(STORAGE_KEYS.user);
+      } catch (err) {
+        console.warn('Could not clear user from localStorage:', err);
+      }
+    }
+  }, [currentUser]);
+
+  useEffect(() => {
+    saveToStorage(STORAGE_KEYS.stats, userStats);
+  }, [userStats]);
 
   const clearGameOverTimer = useCallback(() => {
     if (gameOverTimerRef.current) {
