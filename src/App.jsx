@@ -1,4 +1,19 @@
 import React, { useState, useEffect, useMemo, useRef, useCallback } from 'react';
+import { initializeApp } from 'firebase/app';
+import {
+  getAuth,
+  signInAnonymously,
+  signInWithCustomToken,
+  onAuthStateChanged,
+} from 'firebase/auth';
+import {
+  getFirestore,
+  collection,
+  doc,
+  setDoc,
+  deleteDoc,
+  onSnapshot,
+} from 'firebase/firestore';
 import {
   Crown,
   BookOpen,
@@ -39,6 +54,16 @@ import {
   LogOut,
   UserPlus,
 } from 'lucide-react';
+
+// ==========================================
+// FIREBASE SETUP (Persists changes across refreshes)
+// ==========================================
+const firebaseConfig =
+  typeof __firebase_config !== 'undefined' ? JSON.parse(__firebase_config) : null;
+const firebaseApp = firebaseConfig ? initializeApp(firebaseConfig) : null;
+const auth = firebaseApp ? getAuth(firebaseApp) : null;
+const db = firebaseApp ? getFirestore(firebaseApp) : null;
+const appId = typeof __app_id !== 'undefined' ? __app_id : 'default-app-id';
 
 // ==========================================
 // CHESS SVG PIECES (Staunton-style vectors)
@@ -145,28 +170,220 @@ const PIECE_VALUES = {
   k: 20000,
 };
 
-function playCheckmateSound() {
-  try {
-    const AudioCtx = window.AudioContext || window.webkitAudioContext;
-    if (!AudioCtx) return;
-    const ctx = new AudioCtx();
-    const notes = [523.25, 659.25, 783.99, 1046.5];
-    notes.forEach((freq, i) => {
-      const osc = ctx.createOscillator();
-      const gain = ctx.createGain();
-      osc.type = 'triangle';
-      osc.frequency.setValueAtTime(freq, ctx.currentTime + i * 0.09);
-      gain.gain.setValueAtTime(0.001, ctx.currentTime + i * 0.09);
-      gain.gain.exponentialRampToValueAtTime(0.18, ctx.currentTime + i * 0.09 + 0.02);
-      gain.gain.exponentialRampToValueAtTime(0.001, ctx.currentTime + i * 0.09 + 0.55);
-      osc.connect(gain);
-      gain.connect(ctx.destination);
-      osc.start(ctx.currentTime + i * 0.09);
-      osc.stop(ctx.currentTime + i * 0.09 + 0.6);
-    });
-  } catch {
-    // Ignore audio errors if blocked by browser autoplay policy
+// Piece-square tables (from White's perspective; flipped vertically for Black)
+const PST_PAWN = [
+  [0, 0, 0, 0, 0, 0, 0, 0],
+  [50, 50, 50, 50, 50, 50, 50, 50],
+  [10, 10, 20, 30, 30, 20, 10, 10],
+  [5, 5, 10, 27, 27, 10, 5, 5],
+  [0, 0, 0, 24, 24, 0, 0, 0],
+  [5, -5, -10, 0, 0, -10, -5, 5],
+  [5, 10, 10, -20, -20, 10, 10, 5],
+  [0, 0, 0, 0, 0, 0, 0, 0],
+];
+
+const PST_KNIGHT = [
+  [-50, -40, -30, -30, -30, -30, -40, -50],
+  [-40, -20, 0, 0, 0, 0, -20, -40],
+  [-30, 0, 10, 15, 15, 10, 0, -30],
+  [-30, 5, 15, 20, 20, 15, 5, -30],
+  [-30, 0, 15, 20, 20, 15, 0, -30],
+  [-30, 5, 10, 15, 15, 10, 5, -30],
+  [-40, -20, 0, 5, 5, 0, -20, -40],
+  [-50, -40, -30, -30, -30, -30, -40, -50],
+];
+
+const PST_BISHOP = [
+  [-20, -10, -10, -10, -10, -10, -10, -20],
+  [-10, 0, 0, 0, 0, 0, 0, -10],
+  [-10, 0, 5, 10, 10, 5, 0, -10],
+  [-10, 5, 5, 10, 10, 5, 5, -10],
+  [-10, 0, 10, 10, 10, 10, 0, -10],
+  [-10, 10, 10, 10, 10, 10, 10, -10],
+  [-10, 5, 0, 0, 0, 0, 5, -10],
+  [-20, -10, -10, -10, -10, -10, -10, -20],
+];
+
+const PST_ROOK = [
+  [0, 0, 0, 0, 0, 0, 0, 0],
+  [5, 10, 10, 10, 10, 10, 10, 5],
+  [-5, 0, 0, 0, 0, 0, 0, -5],
+  [-5, 0, 0, 0, 0, 0, 0, -5],
+  [-5, 0, 0, 0, 0, 0, 0, -5],
+  [-5, 0, 0, 0, 0, 0, 0, -5],
+  [-5, 0, 0, 0, 0, 0, 0, -5],
+  [0, 0, 0, 5, 5, 0, 0, 0],
+];
+
+const PST_QUEEN = [
+  [-20, -10, -10, -5, -5, -10, -10, -20],
+  [-10, 0, 0, 0, 0, 0, 0, -10],
+  [-10, 0, 5, 5, 5, 5, 0, -10],
+  [-5, 0, 5, 5, 5, 5, 0, -5],
+  [0, 0, 5, 5, 5, 5, 0, -5],
+  [-10, 5, 5, 5, 5, 5, 0, -10],
+  [-10, 0, 5, 0, 0, 0, 0, -10],
+  [-20, -10, -10, -5, -5, -10, -10, -20],
+];
+
+const PST_KING = [
+  [-30, -40, -40, -50, -50, -40, -40, -30],
+  [-30, -40, -40, -50, -50, -40, -40, -30],
+  [-30, -40, -40, -50, -50, -40, -40, -30],
+  [-30, -40, -40, -50, -50, -40, -40, -30],
+  [-20, -30, -30, -40, -40, -30, -30, -20],
+  [-10, -20, -20, -20, -20, -20, -20, -10],
+  [20, 20, 0, 0, 0, 0, 20, 20],
+  [20, 30, 10, 0, 0, 10, 30, 20],
+];
+
+const PIECE_SQUARE_TABLES = {
+  p: PST_PAWN,
+  n: PST_KNIGHT,
+  b: PST_BISHOP,
+  r: PST_ROOK,
+  q: PST_QUEEN,
+  k: PST_KING,
+};
+
+// ==========================================
+// OPENING BOOK (Used by AI + Visible to Everyone)
+// ==========================================
+const OPENING_BOOK = [
+  {
+    id: 'italian',
+    name: 'Italian Game',
+    eco: 'C50',
+    side: 'White',
+    style: 'Classical & Attacking',
+    moves: ['e4', 'e5', 'Nf3', 'Nc6', 'Bc4', 'Bc5', 'c3', 'Nf6'],
+    description:
+      'One of the oldest and strongest openings. White develops quickly, controls the center, and aims the bishop straight at the weak f7 square.',
+  },
+  {
+    id: 'ruy-lopez',
+    name: 'Ruy Lopez (Spanish)',
+    eco: 'C60',
+    side: 'White',
+    style: 'Strategic & Deep',
+    moves: ['e4', 'e5', 'Nf3', 'Nc6', 'Bb5', 'a6', 'Ba4', 'Nf6', 'O-O'],
+    description:
+      'A favorite of World Champions for centuries. White puts immediate pressure on the knight defending Black’s e5 pawn.',
+  },
+  {
+    id: 'sicilian',
+    name: 'Sicilian Defense',
+    eco: 'B20',
+    side: 'Black',
+    style: 'Sharp & Fighting',
+    moves: ['e4', 'c5', 'Nf3', 'd6', 'd4', 'cxd4', 'Nxd4', 'Nf6', 'Nc3'],
+    description:
+      'Black’s most popular and aggressive reply to e4. Instead of mirroring e5, Black fights for the center asymmetrically.',
+  },
+  {
+    id: 'queens-gambit',
+    name: "Queen's Gambit",
+    eco: 'D06',
+    side: 'White',
+    style: 'Positional Gambit',
+    moves: ['d4', 'd5', 'c4', 'e6', 'Nc3', 'Nf6', 'Bg5', 'Be7'],
+    description:
+      'White offers a flank pawn (c4) to deflect Black’s center pawn (d5) and gain full control of the middle of the board.',
+  },
+  {
+    id: 'french',
+    name: 'French Defense',
+    eco: 'C00',
+    side: 'Black',
+    style: 'Solid & Counterattacking',
+    moves: ['e4', 'e6', 'd4', 'd5', 'Nc3', 'Nf6', 'e5', 'Nfd7'],
+    description:
+      'A rock-solid defense where Black builds a strong pawn chain on e6–d5 and prepares to counterattack White’s center.',
+  },
+  {
+    id: 'caro-kann',
+    name: 'Caro-Kann Defense',
+    eco: 'B10',
+    side: 'Black',
+    style: 'Solid & Safe',
+    moves: ['e4', 'c6', 'd4', 'd5', 'Nc3', 'dxe4', 'Nxe4', 'Bf5'],
+    description:
+      'Very reliable and beginner-friendly. Unlike the French, Black’s light-squared bishop gets to develop outside the pawn chain.',
+  },
+  {
+    id: 'london',
+    name: 'London System',
+    eco: 'D02',
+    side: 'White',
+    style: 'Easy & Solid',
+    moves: ['d4', 'd5', 'Bf4', 'Nf6', 'e3', 'c5', 'c3', 'Nc6', 'Nd2'],
+    description:
+      'A super dependable system where White puts the dark-squared bishop on f4 and builds an unbreakable pawn pyramid.',
+  },
+  {
+    id: 'kings-gambit',
+    name: "King's Gambit",
+    eco: 'C30',
+    side: 'White',
+    style: 'Wild Gambit',
+    moves: ['e4', 'e5', 'f4', 'exf4', 'Nf3', 'g5', 'Bc4'],
+    description:
+      'A classic romantic sacrifice! White sacrifices the f4 pawn immediately to blast open the f-file for an all-out attack on Black’s King.',
+  },
+  {
+    id: 'scandinavian',
+    name: 'Scandinavian Defense',
+    eco: 'B01',
+    side: 'Black',
+    style: 'Direct & Simple',
+    moves: ['e4', 'd5', 'exd5', 'Qxd5', 'Nc3', 'Qa5', 'd4', 'Nf6'],
+    description:
+      'Black immediately challenges White’s e4 pawn on move 1. Simple to learn and leads to active piece play.',
+  },
+  {
+    id: 'scholars-mate',
+    name: "Scholar's Mate Trap",
+    eco: 'C20',
+    side: 'White',
+    style: 'Beginner Trap',
+    moves: ['e4', 'e5', 'Bc4', 'Nc6', 'Qh5', 'Nf6', 'Qxf7#'],
+    description:
+      'A famous 4-move checkmate trap targeting f7. Learn it so you can spot it—and easily defend it with ...Nf6 or ...g6!',
+  },
+];
+
+function getOpeningBookMove(board, aiColor, history = [], castlingRights = null) {
+  if (!history || history.length >= 10) return null;
+  const candidates = [];
+  for (const line of OPENING_BOOK) {
+    if (line.moves.length <= history.length) continue;
+    let matches = true;
+    for (let i = 0; i < history.length; i++) {
+      const h = (history[i] || '').replace(/[+#]/g, '');
+      const b = line.moves[i].replace(/[+#]/g, '');
+      if (h !== b) {
+        matches = false;
+        break;
+      }
+    }
+    if (matches) {
+      candidates.push(line.moves[history.length]);
+    }
   }
+  if (candidates.length === 0) return null;
+
+  const legal = getAllLegalMoves(board, aiColor, castlingRights);
+  const matchingMoves = [];
+  for (const san of candidates) {
+    const cleanSan = san.replace(/[+#]/g, '');
+    const found = legal.find((m) => {
+      const n = getMoveNotation(board, m.fr, m.fc, m.tr, m.tc, false, false).replace(/[+#]/g, '');
+      return n === cleanSan;
+    });
+    if (found) matchingMoves.push(found);
+  }
+  if (matchingMoves.length === 0) return null;
+  return matchingMoves[Math.floor(Math.random() * matchingMoves.length)];
 }
 
 function parseFEN(fen) {
@@ -480,8 +697,10 @@ function evaluateBoard(board, color) {
       if (!piece) continue;
       const p = piece.toLowerCase();
       const val = PIECE_VALUES[p] || 0;
-      const centerBonus = (3.5 - Math.abs(r - 3.5)) * 4 + (3.5 - Math.abs(c - 3.5)) * 4;
-      const total = val + (p === 'k' ? 0 : centerBonus);
+      const isW = isWhitePiece(piece);
+      const table = PIECE_SQUARE_TABLES[p];
+      const pstBonus = table ? (isW ? table[r][c] : table[7 - r][c]) : 0;
+      const total = val + pstBonus;
       if (getPieceColor(piece) === color) {
         score += total;
       } else {
@@ -490,6 +709,76 @@ function evaluateBoard(board, color) {
     }
   }
   return score;
+}
+
+function applyMoveOnBoard(board, m) {
+  const next = cloneBoard(board);
+  let piece = next[m.fr][m.fc];
+  if (piece === 'P' && m.tr === 0) piece = 'Q';
+  if (piece === 'p' && m.tr === 7) piece = 'q';
+  next[m.tr][m.tc] = piece;
+  next[m.fr][m.fc] = null;
+  if (m.castle === 'K') {
+    next[m.tr][5] = next[m.tr][7];
+    next[m.tr][7] = null;
+  } else if (m.castle === 'Q') {
+    next[m.tr][3] = next[m.tr][0];
+    next[m.tr][0] = null;
+  }
+  return { next, piece };
+}
+
+function orderMoves(board, moves) {
+  return [...moves].sort((a, b) => {
+    const capA = a.capture ? (PIECE_VALUES[board[a.tr][a.tc]?.toLowerCase()] || 100) : 0;
+    const capB = b.capture ? (PIECE_VALUES[board[b.tr][b.tc]?.toLowerCase()] || 100) : 0;
+    return capB - capA;
+  });
+}
+
+function minimax(board, depth, alpha, beta, maximizingColor, turnColor, castlingRights) {
+  const moves = getAllLegalMoves(board, turnColor, castlingRights);
+  if (moves.length === 0) {
+    if (isKingInCheck(board, turnColor)) {
+      return turnColor === maximizingColor ? -40000 - depth * 100 : 40000 + depth * 100;
+    }
+    return 0;
+  }
+  if (depth === 0) {
+    return evaluateBoard(board, maximizingColor);
+  }
+
+  const ordered = orderMoves(board, moves);
+  const nextColor = turnColor === 'w' ? 'b' : 'w';
+  const isMax = turnColor === maximizingColor;
+
+  if (isMax) {
+    let best = -Infinity;
+    for (const m of ordered) {
+      const { next, piece } = applyMoveOnBoard(board, m);
+      const nextCast = castlingRights
+        ? updateCastlingRights(castlingRights, m.fr, m.fc, m.tr, m.tc, piece)
+        : null;
+      const val = minimax(next, depth - 1, alpha, beta, maximizingColor, nextColor, nextCast);
+      if (val > best) best = val;
+      if (val > alpha) alpha = val;
+      if (beta <= alpha) break;
+    }
+    return best;
+  } else {
+    let best = Infinity;
+    for (const m of ordered) {
+      const { next, piece } = applyMoveOnBoard(board, m);
+      const nextCast = castlingRights
+        ? updateCastlingRights(castlingRights, m.fr, m.fc, m.tr, m.tc, piece)
+        : null;
+      const val = minimax(next, depth - 1, alpha, beta, maximizingColor, nextColor, nextCast);
+      if (val < best) best = val;
+      if (val < beta) beta = val;
+      if (beta <= alpha) break;
+    }
+    return best;
+  }
 }
 
 // ==========================================
@@ -799,10 +1088,20 @@ function chooseAiMove(
   elo = 1400,
   castlingRights = null,
   style = 'balanced',
-  lastMove = null
+  lastMove = null,
+  history = []
 ) {
   let moves = getAllLegalMoves(board, aiColor, castlingRights);
   if (moves.length === 0) return null;
+
+  // Use Opening Book for standard / strong bots during the opening phase
+  if (
+    elo >= 1000 &&
+    (style === 'balanced' || style === 'aggressive' || style === 'greedy')
+  ) {
+    const bookMove = getOpeningBookMove(board, aiColor, history, castlingRights);
+    if (bookMove) return bookMove;
+  }
 
   // The Cheater: breaks the rules and teleports pieces to capture high-value targets (never the King)
   if (style === 'cheater') {
@@ -1549,9 +1848,65 @@ export default function App() {
   const [toast, setToast] = useState(null);
   const [confirmModal, setConfirmModal] = useState(null);
 
-  // Local state data (works cleanly in browser preview)
+  // Local state data (synced with cloud storage when available)
   const [scenarios, setScenarios] = useState(STARTER_SCENARIOS);
   const [rules, setRules] = useState(STARTER_RULES);
+  const [fbUser, setFbUser] = useState(null);
+
+  // Initialize Auth FIRST before any database reads/writes
+  useEffect(() => {
+    if (!auth) return;
+    const initAuth = async () => {
+      try {
+        if (typeof __initial_auth_token !== 'undefined' && __initial_auth_token) {
+          await signInWithCustomToken(auth, __initial_auth_token);
+        } else {
+          await signInAnonymously(auth);
+        }
+      } catch (err) {
+        console.error('Auth error:', err);
+      }
+    };
+    initAuth();
+    const unsubscribe = onAuthStateChanged(auth, setFbUser);
+    return () => unsubscribe();
+  }, []);
+
+  // Load & live-sync Scenarios and Rulebook from cloud storage
+  useEffect(() => {
+    if (!db || !fbUser) return;
+
+    const scenariosRef = collection(db, 'artifacts', appId, 'public', 'data', 'scenarios');
+    const unsubScenarios = onSnapshot(
+      scenariosRef,
+      (snapshot) => {
+        if (!snapshot.empty) {
+          const loaded = snapshot.docs.map((d) => ({ id: d.id, ...d.data() }));
+          loaded.sort((a, b) => (a.order ?? 999) - (b.order ?? 999));
+          setScenarios(loaded);
+        }
+      },
+      (err) => console.error('Scenarios sync error:', err)
+    );
+
+    const rulesRef = collection(db, 'artifacts', appId, 'public', 'data', 'rules');
+    const unsubRules = onSnapshot(
+      rulesRef,
+      (snapshot) => {
+        if (!snapshot.empty) {
+          const loaded = snapshot.docs.map((d) => ({ id: d.id, ...d.data() }));
+          loaded.sort((a, b) => (a.order ?? 999) - (b.order ?? 999));
+          setRules(loaded);
+        }
+      },
+      (err) => console.error('Rules sync error:', err)
+    );
+
+    return () => {
+      unsubScenarios();
+      unsubRules();
+    };
+  }, [fbUser]);
 
   // Scenario Trainer State
   const [selectedScenarioId, setSelectedScenarioId] = useState(STARTER_SCENARIOS[0].id);
@@ -1570,6 +1925,60 @@ export default function App() {
   // Rulebook Editor State
   const [editingRule, setEditingRule] = useState(null);
   const fileInputRef = useRef(null);
+
+  // Interactive Opening Viewer State
+  const [selectedOpening, setSelectedOpening] = useState(null);
+  const [openingStep, setOpeningStep] = useState(0);
+
+  const openingPositions = useMemo(() => {
+    if (!selectedOpening) return [];
+    const positions = [
+      {
+        board: parseFEN(STANDARD_FEN).board,
+        lastMove: null,
+        moveText: 'Starting Position',
+        turn: 'w',
+      },
+    ];
+    let currentBoard = parseFEN(STANDARD_FEN).board;
+    let currentTurn = 'w';
+    let currentCastling = { ...INITIAL_CASTLING_RIGHTS };
+
+    for (let i = 0; i < selectedOpening.moves.length; i++) {
+      const san = selectedOpening.moves[i];
+      const cleanSan = san.replace(/[+#]/g, '');
+      const legal = getAllLegalMoves(currentBoard, currentTurn, currentCastling);
+      const found = legal.find((m) => {
+        const n = getMoveNotation(currentBoard, m.fr, m.fc, m.tr, m.tc, false, false).replace(
+          /[+#]/g,
+          ''
+        );
+        return n === cleanSan;
+      });
+      if (!found) break;
+
+      const { next, piece } = applyMoveOnBoard(currentBoard, found);
+      currentCastling = updateCastlingRights(
+        currentCastling,
+        found.fr,
+        found.fc,
+        found.tr,
+        found.tc,
+        piece
+      );
+      currentBoard = next;
+      const moveNum = Math.floor(i / 2) + 1;
+      const moveLabel = currentTurn === 'w' ? `${moveNum}. ${san}` : `${moveNum}... ${san}`;
+      positions.push({
+        board: cloneBoard(currentBoard),
+        lastMove: { from: { r: found.fr, c: found.fc }, to: { r: found.tr, c: found.tc } },
+        moveText: moveLabel,
+        turn: currentTurn === 'w' ? 'b' : 'w',
+      });
+      currentTurn = currentTurn === 'w' ? 'b' : 'w';
+    }
+    return positions;
+  }, [selectedOpening]);
 
   // Sandbox State + Built-in Browser AI
   const [sandboxBoard, setSandboxBoard] = useState(() => parseFEN(STANDARD_FEN).board);
@@ -1979,7 +2388,8 @@ export default function App() {
         aiElo,
         sandboxCastling,
         selectedBot?.style || 'balanced',
-        sandboxLastMove
+        sandboxLastMove,
+        sandboxHistory
       );
       setAiThinking(false);
       if (move) {
@@ -1999,7 +2409,7 @@ export default function App() {
     playerColor,
     sandboxBoard,
     sandboxCastling,
-    sandboxHistory.length,
+    sandboxHistory,
     aiElo,
     selectedBot,
     sandboxLastMove,
@@ -2144,6 +2554,7 @@ export default function App() {
     }
     return `${gameOver.winner === 'w' ? 'White' : 'Black'} wins by ${gameOver.reason}!`;
   }, [gameOver, vsAi, playerColor, aiElo, selectedBot]);
+
   const openNewScenarioEditor = () => {
     const parsed = parseFEN(STANDARD_FEN);
     setEditorBoard(parsed.board);
@@ -2174,7 +2585,7 @@ export default function App() {
     setEditorBoard(next);
   };
 
-  const saveScenario = () => {
+  const saveScenario = async () => {
     if (!editingScenario.title.trim()) {
       showToast('Please give your scenario a title.', 'error');
       return;
@@ -2189,26 +2600,42 @@ export default function App() {
       order: editingScenario.order ?? scenarios.length + 1,
       updatedAt: Date.now(),
     };
-    const localId = editingScenario.id || `local-s-${Date.now()}`;
+    const docId = editingScenario.id || `s-${Date.now()}`;
     setScenarios((prev) =>
       editingScenario.id
-        ? prev.map((s) => (s.id === editingScenario.id ? { ...s, ...payload, id: localId } : s))
-        : [...prev, { ...payload, id: localId }]
+        ? prev.map((s) => (s.id === editingScenario.id ? { ...s, ...payload, id: docId } : s))
+        : [...prev, { ...payload, id: docId }]
     );
-    setSelectedScenarioId(localId);
+    setSelectedScenarioId(docId);
     setEditingScenario(null);
-    showToast(editingScenario.id ? 'Scenario updated!' : 'New scenario created!');
+    if (db && fbUser) {
+      try {
+        await setDoc(doc(db, 'artifacts', appId, 'public', 'data', 'scenarios', docId), payload);
+      } catch (err) {
+        console.error('Failed to save scenario:', err);
+        showToast('Saved locally, but cloud save failed.', 'error');
+        return;
+      }
+    }
+    showToast(editingScenario.id ? 'Scenario saved!' : 'New scenario created!');
   };
 
   const confirmDeleteScenario = (s) => {
     setConfirmModal({
       title: 'Delete Scenario',
       message: `Are you sure you want to permanently delete "${s.title}"?`,
-      onConfirm: () => {
+      onConfirm: async () => {
         setScenarios((prev) => prev.filter((item) => item.id !== s.id));
         if (selectedScenarioId === s.id) setSelectedScenarioId(null);
-        showToast('Scenario deleted.');
         setConfirmModal(null);
+        if (db && fbUser) {
+          try {
+            await deleteDoc(doc(db, 'artifacts', appId, 'public', 'data', 'scenarios', s.id));
+          } catch (err) {
+            console.error('Failed to delete scenario:', err);
+          }
+        }
+        showToast('Scenario deleted.');
       },
     });
   };
@@ -2244,7 +2671,7 @@ export default function App() {
     e.target.value = '';
   };
 
-  const saveRule = () => {
+  const saveRule = async () => {
     if (!editingRule.title.trim()) {
       showToast('Please enter a section title.', 'error');
       return;
@@ -2258,13 +2685,22 @@ export default function App() {
       order: editingRule.order ?? rules.length + 1,
       updatedAt: Date.now(),
     };
-    const localId = editingRule.id || `local-r-${Date.now()}`;
+    const docId = editingRule.id || `r-${Date.now()}`;
     setRules((prev) =>
       editingRule.id
-        ? prev.map((r) => (r.id === editingRule.id ? { ...r, ...payload, id: localId } : r))
-        : [...prev, { ...payload, id: localId }]
+        ? prev.map((r) => (r.id === editingRule.id ? { ...r, ...payload, id: docId } : r))
+        : [...prev, { ...payload, id: docId }]
     );
     setEditingRule(null);
+    if (db && fbUser) {
+      try {
+        await setDoc(doc(db, 'artifacts', appId, 'public', 'data', 'rules', docId), payload);
+      } catch (err) {
+        console.error('Failed to save rule:', err);
+        showToast('Saved locally, but cloud save failed.', 'error');
+        return;
+      }
+    }
     showToast(editingRule.id ? 'Rulebook section saved!' : 'New rulebook section added!');
   };
 
@@ -2274,7 +2710,16 @@ export default function App() {
     setRules((prev) => {
       const copy = [...prev];
       [copy[index], copy[targetIdx]] = [copy[targetIdx], copy[index]];
-      return copy;
+      const reordered = copy.map((item, i) => ({ ...item, order: i + 1 }));
+      if (db && fbUser) {
+        reordered.forEach((item) => {
+          const { id, ...rest } = item;
+          setDoc(doc(db, 'artifacts', appId, 'public', 'data', 'rules', id), rest).catch((err) =>
+            console.error('Failed to update rule order:', err)
+          );
+        });
+      }
+      return reordered;
     });
   };
 
@@ -2282,10 +2727,17 @@ export default function App() {
     setConfirmModal({
       title: 'Delete Rulebook Section',
       message: `Are you sure you want to delete "${r.title}"?`,
-      onConfirm: () => {
+      onConfirm: async () => {
         setRules((prev) => prev.filter((item) => item.id !== r.id));
-        showToast('Rulebook section removed.');
         setConfirmModal(null);
+        if (db && fbUser) {
+          try {
+            await deleteDoc(doc(db, 'artifacts', appId, 'public', 'data', 'rules', r.id));
+          } catch (err) {
+            console.error('Failed to delete rule:', err);
+          }
+        }
+        showToast('Rulebook section removed.');
       },
     });
   };
@@ -2305,7 +2757,7 @@ export default function App() {
     <div className={`min-h-screen flex flex-col ${bgMain} transition-colors duration-200`}>
       {/* TOP NAVIGATION BAR */}
       <header className="sticky top-0 z-40 border-b border-[#3d3124] bg-[#211b14] text-stone-100 shadow-md">
-        <div className="max-w-7xl mx-auto px-4 sm:px-6 h-16 flex items-center justify-between gap-4">
+        <div className="w-full px-4 sm:px-6 lg:px-8 h-16 flex items-center justify-between gap-4">
           <div className="flex items-center gap-2.5 shrink-0">
             <div className="w-9 h-9 rounded-lg bg-amber-600/20 border border-amber-500/40 flex items-center justify-center">
               <Crown className="w-5 h-5 text-amber-400" />
@@ -2322,6 +2774,7 @@ export default function App() {
             {[
               { id: 'scenarios', label: 'Scenarios', icon: Swords },
               { id: 'rulebook', label: 'Rulebook', icon: BookOpen },
+              { id: 'openings', label: 'Openings', icon: Sparkles },
               { id: 'sandbox', label: 'Free Play', icon: Gamepad2 },
             ].map((tab) => {
               const Icon = tab.icon;
@@ -2458,7 +2911,7 @@ export default function App() {
       </header>
 
       {/* MAIN CONTENT */}
-      <main className="flex-1 max-w-7xl w-full mx-auto px-4 sm:px-6 py-6">
+      <main className="flex-1 w-full px-4 sm:px-6 lg:px-8 py-6">
         {activeTab === 'scenarios' && (
           <div className="grid grid-cols-1 lg:grid-cols-12 gap-6 items-start">
             <aside className={`lg:col-span-4 rounded-2xl border overflow-hidden ${sidebarBg}`}>
@@ -3046,6 +3499,74 @@ export default function App() {
           </div>
         )}
 
+        {activeTab === 'openings' && (
+          <div className="space-y-6">
+            <div>
+              <h2 className="text-2xl font-bold flex items-center gap-2">
+                <Sparkles className="w-6 h-6 text-amber-600" /> Opening Book
+              </h2>
+              <p className="text-sm opacity-75 mt-1">
+                Browse classic openings, gambits, and traps! Stronger bots also use these exact
+                opening lines automatically during Free Play.
+              </p>
+            </div>
+
+            <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 gap-4">
+              {OPENING_BOOK.map((op) => (
+                <article
+                  key={op.id}
+                  onClick={() => {
+                    setSelectedOpening(op);
+                    setOpeningStep(0);
+                  }}
+                  className={`rounded-2xl border p-5 flex flex-col justify-between gap-4 cursor-pointer transition-all hover:border-amber-500/70 hover:shadow-md ${cardBg}`}
+                >
+                  <div className="space-y-2.5">
+                    <div className="flex items-start justify-between gap-2">
+                      <div>
+                        <h3 className="font-bold text-lg leading-tight">{op.name}</h3>
+                        <p className="text-xs opacity-65 mt-0.5">{op.style}</p>
+                      </div>
+                      <span className="px-2 py-0.5 rounded-full text-[11px] font-bold bg-amber-500/15 text-amber-700 dark:text-amber-300 border border-amber-500/30 shrink-0">
+                        {op.eco}
+                      </span>
+                    </div>
+
+                    <div className="flex items-center gap-2 text-xs">
+                      <span
+                        className={`px-2 py-0.5 rounded-md font-semibold border ${
+                          op.side === 'White'
+                            ? 'bg-white text-stone-900 border-stone-300'
+                            : 'bg-slate-800 text-white border-slate-700'
+                        }`}
+                      >
+                        For {op.side}
+                      </span>
+                    </div>
+
+                    <p className="text-sm opacity-80 leading-relaxed">{op.description}</p>
+                  </div>
+
+                  <div className="rounded-xl bg-black/5 dark:bg-white/5 border border-stone-200 dark:border-slate-800 p-3">
+                    <p className="text-[10px] font-semibold uppercase tracking-wide opacity-60 mb-1.5">
+                      Main Line Moves
+                    </p>
+                    <p className="text-xs font-mono leading-relaxed">
+                      {op.moves.reduce((acc, mv, i) => {
+                        if (i % 2 === 0) return `${acc}${acc ? ' ' : ''}${i / 2 + 1}. ${mv}`;
+                        return `${acc} ${mv}`;
+                      }, '')}
+                    </p>
+                    <p className="text-[11px] font-semibold text-amber-600 dark:text-amber-400 mt-2">
+                      Click to step through on board →
+                    </p>
+                  </div>
+                </article>
+              ))}
+            </div>
+          </div>
+        )}
+
         {activeTab === 'sandbox' && (
           <div className={`w-full rounded-2xl border p-4 sm:p-6 ${cardBg}`}>
             {gameOver && !showGameOverModal && (
@@ -3311,6 +3832,80 @@ export default function App() {
       </main>
 
       {/* BOT SELECTION MENU MODAL */}
+      {selectedOpening && openingPositions.length > 0 && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/60 backdrop-blur-sm p-4">
+          <div
+            className={`w-full max-w-lg rounded-2xl border p-6 shadow-2xl space-y-4 ${cardBg}`}
+          >
+            <div className="flex items-start justify-between gap-3">
+              <div>
+                <div className="flex items-center gap-2">
+                  <h3 className="font-bold text-lg leading-tight">{selectedOpening.name}</h3>
+                  <span className="px-2 py-0.5 rounded-full text-[11px] font-bold bg-amber-500/15 text-amber-700 dark:text-amber-300 border border-amber-500/30">
+                    {selectedOpening.eco}
+                  </span>
+                </div>
+                <p className="text-xs opacity-70 mt-1">{selectedOpening.description}</p>
+              </div>
+              <button
+                type="button"
+                onClick={() => setSelectedOpening(null)}
+                className="p-1.5 rounded-lg hover:bg-stone-200/50 dark:hover:bg-slate-800 shrink-0"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+
+            <div className="flex flex-col items-center gap-3">
+              <ChessBoard
+                board={openingPositions[openingStep]?.board || parseFEN(STANDARD_FEN).board}
+                lastMove={openingPositions[openingStep]?.lastMove || null}
+                interactive={false}
+                sizeClass="w-full max-w-[360px]"
+              />
+
+              <div className="w-full flex items-center justify-between text-xs px-3 py-2 rounded-xl bg-black/5 dark:bg-white/5 border border-stone-200 dark:border-slate-800">
+                <span className="font-mono font-bold text-amber-600 dark:text-amber-400">
+                  {openingPositions[openingStep]?.moveText}
+                </span>
+                <span className="opacity-65">
+                  Step {openingStep} / {openingPositions.length - 1}
+                </span>
+              </div>
+
+              <div className="w-full flex items-center gap-2">
+                <button
+                  type="button"
+                  onClick={() => setOpeningStep(0)}
+                  disabled={openingStep === 0}
+                  className="px-3 py-2 rounded-xl text-xs font-semibold border border-stone-300 dark:border-slate-700 hover:bg-stone-100 dark:hover:bg-slate-800 disabled:opacity-40"
+                >
+                  Restart
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setOpeningStep((s) => Math.max(0, s - 1))}
+                  disabled={openingStep === 0}
+                  className="flex-1 py-2 rounded-xl text-xs font-semibold border border-stone-300 dark:border-slate-700 hover:bg-stone-100 dark:hover:bg-slate-800 disabled:opacity-40"
+                >
+                  Back
+                </button>
+                <button
+                  type="button"
+                  onClick={() =>
+                    setOpeningStep((s) => Math.min(openingPositions.length - 1, s + 1))
+                  }
+                  disabled={openingStep >= openingPositions.length - 1}
+                  className="flex-1 py-2 rounded-xl text-xs font-semibold bg-amber-600 hover:bg-amber-500 text-white shadow disabled:opacity-40"
+                >
+                  {openingStep >= openingPositions.length - 1 ? 'Done!' : 'Continue'}
+                </button>
+              </div>
+            </div>
+          </div>
+        </div>
+      )}
+
       {showBotMenu && (
         <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/60 backdrop-blur-sm p-4">
           <div
